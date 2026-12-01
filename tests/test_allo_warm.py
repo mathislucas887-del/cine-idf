@@ -185,3 +185,28 @@ def test_allo_fetch_force_bypasses_ttl(monkeypatch):
     got2 = S.allo_fetch("W9230", "2026-11-25", force=True)
     assert calls == [("W9230", "2026-11-25")]
     assert len(json.loads(got2)["films"]) == 2
+
+
+
+def test_warm_horizon_default_cap_is_70():
+    assert S.ALLO_WARM_MAX == 70
+    # 1er déc. → 31 janv. = 62 j., sous le plafond
+    assert S.warm_horizon("2026-12-01", "2027-01-31") == 62
+    assert S.warm_horizon("2026-12-01", "2027-03-15") == 70
+
+
+def test_warm_pass_discovers_dates_beyond_28_day_floor():
+    """Si le 28e jour a encore des séances, on ne s’arrête pas au plancher : on cherche les dates suivantes."""
+    cines = _cines("AAA01")
+    def fetch(c, dd):
+        # 1er–31 déc. : séances ; 1er–3 janv. : vides confirmés
+        if dd <= "2026-12-31":
+            _put(c["allocineId"], dd, [{"id": 1, "title": "F", "times": [{"time": dd + "T18:00:00"}]}])
+        else:
+            _put(c["allocineId"], dd, [])
+    S.ALLO_WARM["last"] = "2026-12-28"
+    out = S.warm_pass(cines=cines, today="2026-12-01", fetch=fetch, now_ts=time.time() + 10_000)
+    assert out["last"] == "2026-12-31"
+    assert out["empty_streak"] == 3
+    # 1er déc. → 3 janv. inclus
+    assert out["days"] == 34

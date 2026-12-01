@@ -12,7 +12,7 @@
   function knownDates() {
     const strip = (typeof DAYS !== "undefined" && DAYS.length && typeof ymd === "function") ? DAYS.map(d => ymd(d)) : [];
     const last = (window.ALLO_LAST || (window.MATCHCAT || {}).last || "");
-    return TimeSlot.rangeDates(strip, last, 42);
+    return TimeSlot.rangeDates(strip, last, 70);
   }
   function lastLabel(dates) {
     const last = (dates || SELDATES || [])[(dates || SELDATES || []).length - 1];

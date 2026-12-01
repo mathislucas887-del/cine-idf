@@ -462,7 +462,7 @@ ALLO_CINES = [c for c in ALL_CINES if c.get("allocineId")]
 # Un jour pas encore calculé (absence de cache, erreur, timeout) n’est pas compté comme vide.
 ALLO_CACHE_DIR = os.environ.get("ALLO_CACHE", os.path.join(ROOT, "cache", "allocine"))
 ALLO_WARM = {"on": False, "last": "", "started": 0, "pass_at": 0, "day": "", "done_days": 0, "total_days": 0, "empty_streak": 0, "eta_s": 0}
-ALLO_WARM_MAX = 42
+ALLO_WARM_MAX = 70  # ~10 semaines : Allociné publie parfois des séances (événements, reprises) au-delà de 42 j.
 ALLO_WARM_REFRESH = 3 * 3600
 ALLO_WARM_FORCE_DAYS = 7  # J à J+6 : la semaine à l’affiche, souvent complétée après un premier cache partiel
 _ALLO_DISK_KEY = re.compile(r"^allo:[A-Za-z0-9]{5}\d{4}-\d{2}-\d{2}$")
@@ -594,7 +594,7 @@ def allo_status():
     return {"last": ALLO_WARM.get("last") or "", "warm": {k: ALLO_WARM.get(k) for k in ("on", "day", "done_days", "total_days", "pass_at", "empty_streak", "eta_s")}}
 
 def warm_horizon(today=None, last=None, cap=None):
-    """Nombre de jours J..J+N à préchauffer : au moins 28, jusqu’au dernier jour publié connu, plafonné."""
+    """Nombre de jours J..J+N à préchauffer : au moins 28, jusqu’au dernier jour publié connu, plafonné (70)."""
     import datetime
     cap = ALLO_WARM_MAX if cap is None else cap
     today = today or datetime.date.today().isoformat()
@@ -658,7 +658,9 @@ def warm_pass(cines=None, today=None, fetch=None, now_ts=None, sleep=None):
         elif day_has_shows(dd, cines):
             empty = 0
             if dd > last_show: last_show = dd
-            n = max(n, warm_horizon(today, last_show))
+            # Si le dernier jour de l’horizon a encore des séances, on regarde au moins
+            # 3 jours de plus (plafonné), pour découvrir les nouvelles dates publiées.
+            n = min(ALLO_WARM_MAX, max(n, k + 4, warm_horizon(today, last_show)))
             ALLO_WARM["total_days"] = n
         else:
             empty += 1

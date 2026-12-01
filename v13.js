@@ -8,7 +8,7 @@ const saveMS = () => LS.set("match", {sw: MS.sw, hist: MS.hist.slice(-30), once:
 const OPT = Object.assign({genre: "", sort: "reco", cines: [], replay: false}, LS.get("matchOpt", {})); if (OPT.sort === "date") OPT.sort = "reco";
 const CAT = {films: [], at: 0, loading: false, err: "", days: 0};
 window.MATCHCAT = CAT;
-// ---------- Catalogue : 7 à 28 jours de séances, Pathé + partenaires, dédoublonné par ID Allociné ----------
+// ---------- Catalogue : 7 jours minimum, jusqu’au dernier jour publié (plafond 70), Pathé + partenaires, dédoublonné par ID Allociné ----------
 function ingestDay(by, x, now) {
   let n = 0;
   Object.entries((x && x.cinemas) || {}).forEach(([cid, films]) => { const c = byId(cid); if (!ELIG(c) || !films) return;
@@ -21,10 +21,16 @@ function ingestDay(by, x, now) {
 async function loadCatalog(force) {
   const auto = force === "auto";
   if (CAT.loading || (!force && CAT.films.length && Date.now() - CAT.at < 20 * 6e4)) return;
-  // v22 : le rafraîchissement auto (30 min) ne reprend que aujourd’hui + demain ; la fenêtre 7–28 jours est chargée au premier passage, au bouton Réessayer, ou si CinéMatch s’ouvre sur un catalogue périmé.
+  // v22 : le rafraîchissement auto (30 min) ne reprend que aujourd’hui + demain ; la fenêtre (7 j. jusqu’au dernier jour publié, plafond 70) est chargée au premier passage, au bouton Réessayer, ou si CinéMatch s’ouvre sur un catalogue périmé.
   if (auto && !(CAT.all || CAT.films.length)) force = true;
   CAT.loading = true; CAT.err = "";
-  const MIN = 7, MAX = 28, day = i => { const d = new Date(); d.setHours(12, 0, 0, 0); d.setDate(d.getDate() + i); return ymd(d); };
+  const MIN = 7, CAP = 70, day = i => { const d = new Date(); d.setHours(12, 0, 0, 0); d.setDate(d.getDate() + i); return ymd(d); };
+  let MAX = 28;
+  const last = window.ALLO_LAST || "";
+  if (/^\d{4}-\d{2}-\d{2}$/.test(last)) {
+    const span = Math.round((new Date(last + "T12:00") - new Date(day(0) + "T12:00")) / 864e5) + 1;
+    if (span > MAX) MAX = Math.min(CAP, span);
+  }
   const now = new Date().toISOString().slice(0, 16);
   const fetchDay = d => window.fetchDayShows ? fetchDayShows(d) : fetch("/allocine-all/" + d).then(j);
   if (auto && (CAT.all || CAT.films.length)) {
