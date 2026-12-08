@@ -113,7 +113,7 @@ def test_warm_pass_does_not_count_uncomputed_as_empty():
     assert S.day_confirmed_empty(late, cines) is False
 
 
-def test_warm_pass_stops_after_three_confirmed_empty_days():
+def test_warm_pass_does_not_stop_after_three_confirmed_empty_days():
     cines = _cines("AAA01")
     def fetch(c, dd):
         # 24-29 : séances ; 30, 01, 02 : vides confirmés
@@ -123,9 +123,9 @@ def test_warm_pass_stops_after_three_confirmed_empty_days():
             _put(c["allocineId"], dd, [])
     out = S.warm_pass(cines=cines, today="2026-11-24", fetch=fetch, now_ts=time.time() + 10_000)
     assert out["last"] == "2026-11-29"
-    assert out["empty_streak"] == 3
-    # on s'arrête au 3e vide (2 déc), on ne parcourt pas tout l'horizon
-    assert out["days"] == 9  # 24 nov → 2 déc inclus
+    assert out["empty_streak"] >= 3
+    # v38 : on continue jusqu’au plafond pour ne pas rater des séances après un trou
+    assert out["days"] == S.ALLO_WARM_MAX
 
 
 def test_meta_persists_last(tmp_path, monkeypatch):
@@ -152,8 +152,10 @@ def test_warm_refreshes_first_seven_days_even_if_cache_is_fresh():
     # J à J+6 doivent être rappelés malgré un cache frais
     for d in ["2026-11-24", "2026-11-25", "2026-11-26", "2026-11-27", "2026-11-28", "2026-11-29", "2026-11-30"]:
         assert d in fetched, d
-    # J+7 (1er déc.) est encore dans la fenêtre de skip 3 h
-    assert "2026-12-01" not in fetched
+    # v38 : J+7 (1er déc.) est aussi forcé
+    assert "2026-12-01" in fetched
+    # J+8 (2 déc.) reste dans la fenêtre de skip 3 h
+    assert "2026-12-02" not in fetched
     assert out["last"] >= "2026-11-30"
 
 
@@ -188,11 +190,12 @@ def test_allo_fetch_force_bypasses_ttl(monkeypatch):
 
 
 
-def test_warm_horizon_default_cap_is_70():
-    assert S.ALLO_WARM_MAX == 70
-    # 1er déc. → 31 janv. = 62 j., sous le plafond
-    assert S.warm_horizon("2026-12-01", "2027-01-31") == 62
-    assert S.warm_horizon("2026-12-01", "2027-03-15") == 70
+def test_warm_horizon_default_cap_is_100():
+    assert S.ALLO_WARM_MAX == 100
+    assert S.ALLO_WARM_FORCE_DAYS == 8  # J à J+7
+    # 8 déc. → 10 mars = 93 j., sous le plafond 100
+    assert S.warm_horizon("2026-12-08", "2027-03-10") == 93
+    assert S.warm_horizon("2026-12-08", "2027-04-30") == 100
 
 
 def test_warm_pass_discovers_dates_beyond_28_day_floor():
@@ -207,6 +210,84 @@ def test_warm_pass_discovers_dates_beyond_28_day_floor():
     S.ALLO_WARM["last"] = "2026-12-28"
     out = S.warm_pass(cines=cines, today="2026-12-01", fetch=fetch, now_ts=time.time() + 10_000)
     assert out["last"] == "2026-12-31"
-    assert out["empty_streak"] == 3
-    # 1er déc. → 3 janv. inclus
-    assert out["days"] == 34
+    assert out["days"] == S.ALLO_WARM_MAX
+
+
+def test_warm_status_reports_current_cinema_and_progress():
+    cines = [{"id": "a", "name": "Ciné A", "allocineId": "AAA01", "type": "pathe"},
+             {"id": "b", "name": "Ciné B", "allocineId": "BBB02", "type": "pathe"}]
+    seen = []
+    def fetch(c, dd):
+        seen.append((ALLO := S.ALLO_WARM["cinema"], S.ALLO_WARM["done_cines"], S.ALLO_WARM["cinema_id"]))
+        _put(c["allocineId"], dd, [{"id": 1, "title": "F", "times": [{"time": dd + "T20:00:00"}]}])
+    S.warm_pass(cines=cines, today="2026-12-08", fetch=fetch, now_ts=time.time())
+    assert seen[0] == ("Ciné A", 0, "AAA01")
+    assert seen[1][0] == "Ciné B" and seen[1][1] == 1
+    st = S.allo_status()["warm"]
+    assert "done_cines" in st and "cinema" in st and "total_cines" in st
+
+
+def test_pagination_stops_if_page_does_not_advance(monkeypatch):
+    calls = []
+    def fake_get(url):
+        calls.append(url)
+        # La page renvoyée reste 1 alors qu'on demande la suivante : ne doit pas boucler.
+        return {"pagination": {"page": "1", "totalPages": "5"}, "results": []}
+    monkeypatch.setattr(S, "allo_get", fake_get)
+    body = S.allo_live("W9230", "2026-12-08", "allo:W92302026-12-08")
+    assert len(calls) <= 2
+    assert json.loads(body)["films"] == []
+
+
+def test_warm_priority_over_background_refresh():
+    """Un rafraîchissement de fond en attente ne passe pas devant le préchauffage."""
+    import threading
+    order = []
+    gate = threading.Event()
+    started_bg = threading.Event()
+
+    def fake_allo_get(url):
+        order.append(getattr(S.BG, "role", "fg"))
+        return {"ok": url}
+
+    # On bloque le sémaphore pour empiler les demandeurs, puis on libère.
+    S.ALLO_BUSY[0] = True
+    orig = S._allo_get
+    S._allo_get = fake_allo_get
+    try:
+        def bg():
+            S.BG.on = True; S.BG.role = "bg"
+            started_bg.set()
+            S.allo_get("bg")
+        def warm():
+            S.BG.on = True; S.BG.role = "warm"
+            gate.wait(2)
+            S.allo_get("warm")
+        tb = threading.Thread(target=bg); tw = threading.Thread(target=warm)
+        tb.start(); started_bg.wait(2)
+        time.sleep(0.2)
+        tw.start()
+        time.sleep(0.3)  # warm est en file avant qu'on libère
+        gate.set()
+        time.sleep(0.2)
+        S._allo_release()
+        tb.join(3); tw.join(3)
+    finally:
+        S._allo_get = orig
+    assert order[0] == "warm", order
+    assert "bg" in order
+
+
+def test_warm_progress_advances_done_cines_and_done_days():
+    cines = _cines("AAA01", "BBB02", "CCC03")
+    progress = []
+    def fetch(c, dd):
+        progress.append((S.ALLO_WARM["day"], S.ALLO_WARM["done_cines"], S.ALLO_WARM["done_days"]))
+        _put(c["allocineId"], dd, [{"id": 1, "title": "F", "times": [{"time": dd + "T18:00:00"}]}])
+    out = S.warm_pass(cines=cines, today="2026-12-08", fetch=fetch)
+    # pendant le 1er jour, done_cines passe 0 → 1 → 2 avant que done_days bouge
+    first_day = [p for p in progress if p[0] == "2026-12-08"]
+    assert [p[1] for p in first_day] == [0, 1, 2]
+    assert all(p[2] == 0 for p in first_day)
+    assert out["days"] == S.ALLO_WARM_MAX
+    assert S.ALLO_WARM["done_days"] == S.ALLO_WARM_MAX

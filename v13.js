@@ -8,7 +8,7 @@ const saveMS = () => LS.set("match", {sw: MS.sw, hist: MS.hist.slice(-30), once:
 const OPT = Object.assign({genre: "", sort: "reco", cines: [], replay: false}, LS.get("matchOpt", {})); if (OPT.sort === "date") OPT.sort = "reco";
 const CAT = {films: [], at: 0, loading: false, err: "", days: 0};
 window.MATCHCAT = CAT;
-// ---------- Catalogue : 7 jours minimum, jusqu’au dernier jour publié (plafond 70), Pathé + partenaires, dédoublonné par ID Allociné ----------
+// ---------- Catalogue : 7 jours minimum, jusqu’au dernier jour publié (plafond 100), Pathé + partenaires, dédoublonné par ID Allociné ----------
 function ingestDay(by, x, now) {
   let n = 0;
   Object.entries((x && x.cinemas) || {}).forEach(([cid, films]) => { const c = byId(cid); if (!ELIG(c) || !films) return;
@@ -21,10 +21,10 @@ function ingestDay(by, x, now) {
 async function loadCatalog(force) {
   const auto = force === "auto";
   if (CAT.loading || (!force && CAT.films.length && Date.now() - CAT.at < 20 * 6e4)) return;
-  // v22 : le rafraîchissement auto (30 min) ne reprend que aujourd’hui + demain ; la fenêtre (7 j. jusqu’au dernier jour publié, plafond 70) est chargée au premier passage, au bouton Réessayer, ou si CinéMatch s’ouvre sur un catalogue périmé.
+  // v22 : le rafraîchissement auto (30 min) ne reprend que aujourd’hui + demain ; la fenêtre (7 j. jusqu’au dernier jour publié, plafond 100) est chargée au premier passage, au bouton Réessayer, ou si CinéMatch s’ouvre sur un catalogue périmé.
   if (auto && !(CAT.all || CAT.films.length)) force = true;
   CAT.loading = true; CAT.err = "";
-  const MIN = 7, CAP = 70, day = i => { const d = new Date(); d.setHours(12, 0, 0, 0); d.setDate(d.getDate() + i); return ymd(d); };
+  const MIN = 7, CAP = 100, day = i => { const d = new Date(); d.setHours(12, 0, 0, 0); d.setDate(d.getDate() + i); return ymd(d); };
   let MAX = 28;
   const last = window.ALLO_LAST || "";
   if (/^\d{4}-\d{2}-\d{2}$/.test(last)) {
@@ -54,7 +54,7 @@ async function loadCatalog(force) {
       if (x && x.computed === false) { /* pas encore calculé : n'arrête pas la plage */ }
       else empty = n ? 0 : empty + 1;
     } catch (e) { /* erreur : jour non calculé, pas « vide » */ }
-    if (i >= MIN - 1 && empty >= 3) break;
+    // v38 : pas d’arrêt après 3 jours vides — des séances publiées peuvent suivre un trou (jusqu’au plafond 100).
   }
   CAT.loading = false; CAT.days = ok; window.dispatchEvent(new Event("cinecat"));
   if (!ok || !got) { CAT.err = "Allociné ne répond pas pour le moment. Nouvel essai automatique dans 1 minute…"; setTimeout(() => loadCatalog(true), 60000); }

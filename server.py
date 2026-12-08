@@ -344,7 +344,7 @@ def allo_fetch(cid, date, force=False):
             if key not in REFRESHING:
                 REFRESHING.add(key)
                 def bg():
-                    BG.on = True
+                    BG.on = True; BG.role = "bg"
                     try: allo_live(cid, date, key)
                     except Exception: pass
                     finally: REFRESHING.discard(key)
@@ -359,17 +359,63 @@ ASEM = threading.BoundedSemaphore(1); STAT = {"ok_at": 0, "err_at": 0, "err": ""
 REPORTS = []; AGENDA = {"at": 0, "films": []}
 _snap_dirty = threading.Event(); ALLO_GAP = 1.5  # v17 : 1 requête Allociné à la fois, espacées de 1,5 s; REPORTS = []; AGENDA = {"at": 0, "films": []}
 BG = threading.local(); WAITQ = [0]; WQL = threading.Lock()  # v19 : priorité aux requêtes des visiteurs sur le préchargement en arrière-plan
+# v38 : 3 niveaux avant le sémaphore Allociné (toujours 1 requête à la fois, 1,5 s d’écart) :
+#   visiteurs > préchauffage > autres tâches de fond (rafraîchissement stale-while-revalidate, agenda).
+#   Le préchauffage ne cède aux visiteurs que WARM_FG_MAX_WAIT s au plus, pour ne jamais rester bloqué.
+ALLO_GATE = threading.Condition()
+ALLO_QUEUE = []  # tickets (priorité, ordre, rôle) en attente du créneau Allociné
+ALLO_BUSY = [False]
+ALLO_SEQ = [0]
+ALLO_PRIO = {"fg": 0, "warm": 1, "bg": 2}
+WARM_FG_MAX_WAIT = 6  # le préchauffage ne cède aux visiteurs que 6 s au plus
+
+def _allo_role():
+    r = getattr(BG, "role", None)
+    if r in ALLO_PRIO: return r
+    return "bg" if getattr(BG, "on", False) else "fg"
+
+def _allo_acquire(role):
+    """Un seul créneau Allociné. À la libération, le ticket le plus prioritaire passe :
+    visiteurs, puis préchauffage, puis fond. Un préchauffage qui attend depuis
+    WARM_FG_MAX_WAIT s passe devant les visiteurs (anti-famine)."""
+    t_wait = time.time()
+    with ALLO_GATE:
+        ALLO_SEQ[0] += 1
+        ticket = [ALLO_PRIO[role], ALLO_SEQ[0], role, t_wait]
+        ALLO_QUEUE.append(ticket)
+        try:
+            while True:
+                if not ALLO_BUSY[0]:
+                    def key(t):
+                        prio = t[0]
+                        if t[2] == "warm" and time.time() - t[3] >= WARM_FG_MAX_WAIT:
+                            prio = -1
+                        return (prio, t[1])
+                    best = min(ALLO_QUEUE, key=key)
+                    if best is ticket:
+                        ALLO_BUSY[0] = True
+                        ALLO_QUEUE.remove(ticket)
+                        return
+                ALLO_GATE.wait(0.25)
+        except BaseException:
+            if ticket in ALLO_QUEUE:
+                ALLO_QUEUE.remove(ticket)
+            ALLO_GATE.notify_all()
+            raise
+
+def _allo_release():
+    with ALLO_GATE:
+        ALLO_BUSY[0] = False
+        ALLO_GATE.notify_all()
+
 def allo_get(url):
     if time.time() < STAT["backoff_until"]: raise RuntimeError("Allociné ralentit : file d’attente, réessai sous peu")
-    bg = getattr(BG, "on", False)
-    if bg:
-        while WAITQ[0] > 0: time.sleep(0.3)
-    else:
-        with WQL: WAITQ[0] += 1
-    try: return _allo_get(url)
+    _allo_acquire(_allo_role())
+    try:
+        return _allo_get(url)
     finally:
-        if not bg:
-            with WQL: WAITQ[0] -= 1
+        _allo_release()
+
 def _allo_get(url):
     with ASEM:
         w = STAT["last_req"] + ALLO_GAP - time.time()
@@ -389,7 +435,7 @@ def status():
             "allocine_ok": STAT["n_ok"], "allocine_errors": STAT["n_err"], "throttled": time.time() < STAT["backoff_until"], "agenda_at": AGENDA["at"], "backoff_s": STAT["backoff_s"], "snapshot": {k: STAT[k] for k in ("snap_loaded", "snap_push", "snap_err", "snap_bytes") if k in STAT}, "reports": len(REPORTS), "now": int(time.time()), "storage": {k: DURABLE.get(k) for k in ("backend", "last_push", "last_pull", "error")}, "mail": mail_provider() or "aucun", "tmdb": {**TSTAT, "cached": len(TMDB), "queue": len(TMDBQ)}, "allo": allo_status()}
 def build_agenda():
     import datetime
-    BG.on = True
+    BG.on = True; BG.role = "bg"
     big = [c for c in ALLO_CINES if c.get("type") == "pathe" and c.get("allocineId")][:12]
     while True:
         out = {}
@@ -412,10 +458,22 @@ def allo_live(cid, date, key):
         parts = [None, cid, date]; now = time.time()
         if True:
             films, page, total = [], 0, 1
-            while page < total and page < 10:
-                url = "https://www.allocine.fr/_/showtimes/theater-%s/d-%s/p-%d/" % (parts[1], parts[2], page + 1)
+            pages_done = 0
+            while page < total and pages_done < 10:
+                req_page = page + 1
+                url = "https://www.allocine.fr/_/showtimes/theater-%s/d-%s/p-%d/" % (parts[1], parts[2], req_page)
                 d = allo_get(url)
-                page = int(d["pagination"]["page"]); total = int(d["pagination"]["totalPages"])
+                pages_done += 1
+                pag = d.get("pagination") if isinstance(d, dict) else None
+                try:
+                    got = int((pag or {}).get("page") or req_page)
+                    total = int((pag or {}).get("totalPages") or 0)
+                except (TypeError, ValueError):
+                    got, total = req_page, req_page
+                # v38 : si la page renvoyée ne progresse pas, on arrête (pas de boucle sur la même page).
+                if got < req_page:
+                    break
+                page = got
                 for el in d.get("results", []):
                     m = el.get("movie")
                     if not m: continue
@@ -461,10 +519,11 @@ ALLO_CINES = [c for c in ALL_CINES if c.get("allocineId")]
 # Un jour n’est « vide » que s’il a été calculé pour tous les cinémas et qu’aucune séance n’y figure.
 # Un jour pas encore calculé (absence de cache, erreur, timeout) n’est pas compté comme vide.
 ALLO_CACHE_DIR = os.environ.get("ALLO_CACHE", os.path.join(ROOT, "cache", "allocine"))
-ALLO_WARM = {"on": False, "last": "", "started": 0, "pass_at": 0, "day": "", "done_days": 0, "total_days": 0, "empty_streak": 0, "eta_s": 0}
-ALLO_WARM_MAX = 70  # ~10 semaines : Allociné publie parfois des séances (événements, reprises) au-delà de 42 j.
+ALLO_WARM = {"on": False, "last": "", "started": 0, "pass_at": 0, "day": "", "done_days": 0, "total_days": 0, "empty_streak": 0, "eta_s": 0,
+             "cinema": "", "cinema_id": "", "done_cines": 0, "total_cines": 0}
+ALLO_WARM_MAX = 100  # v38 : ~14 semaines, couvre au moins le 10 mars 2027 depuis début décembre, avec marge
 ALLO_WARM_REFRESH = 3 * 3600
-ALLO_WARM_FORCE_DAYS = 7  # J à J+6 : la semaine à l’affiche, souvent complétée après un premier cache partiel
+ALLO_WARM_FORCE_DAYS = 8  # v38 : J à J+7 toujours rafraîchis (programme souvent complété après un 1er cache partiel)
 _ALLO_DISK_KEY = re.compile(r"^allo:[A-Za-z0-9]{5}\d{4}-\d{2}-\d{2}$")
 
 def allo_cache_dir():
@@ -591,10 +650,10 @@ def day_confirmed_empty(dd, cines=None):
     return day_is_computed(dd, cines) and not day_has_shows(dd, cines)
 
 def allo_status():
-    return {"last": ALLO_WARM.get("last") or "", "warm": {k: ALLO_WARM.get(k) for k in ("on", "day", "done_days", "total_days", "pass_at", "empty_streak", "eta_s")}}
+    return {"last": ALLO_WARM.get("last") or "", "warm": {k: ALLO_WARM.get(k) for k in ("on", "day", "done_days", "total_days", "pass_at", "empty_streak", "eta_s", "cinema", "cinema_id", "done_cines", "total_cines")}}
 
 def warm_horizon(today=None, last=None, cap=None):
-    """Nombre de jours J..J+N à préchauffer : au moins 28, jusqu’au dernier jour publié connu, plafonné (70)."""
+    """Nombre de jours J..J+N à préchauffer : au moins 28, jusqu’au dernier jour publié connu, plafonné (100)."""
     import datetime
     cap = ALLO_WARM_MAX if cap is None else cap
     today = today or datetime.date.today().isoformat()
@@ -626,7 +685,9 @@ def warm_pass(cines=None, today=None, fetch=None, now_ts=None, sleep=None):
     start = datetime.date.fromisoformat(today)
     empty = 0
     last_show = ALLO_WARM.get("last") or ""
-    n = warm_horizon(today, last_show)
+    # v38 : on parcourt tout le plafond (100 j.) pour trouver la dernière date publiée, même après un trou.
+    # Au-delà de J+7, un cache de moins de 3 h n’est pas redemandé.
+    n = ALLO_WARM_MAX
     ALLO_WARM["on"] = True
     ALLO_WARM["total_days"] = n
     ALLO_WARM["done_days"] = 0
@@ -638,11 +699,16 @@ def warm_pass(cines=None, today=None, fetch=None, now_ts=None, sleep=None):
     while k < n and k < ALLO_WARM_MAX:
         dd = (start + datetime.timedelta(days=k)).isoformat()
         ALLO_WARM["day"] = dd
-        for c in cines:
-            # J..J+6 : toujours rafraîchir (le programme de la semaine peut être complété après un 1er cache partiel).
+        ALLO_WARM["total_cines"] = len(cines)
+        ALLO_WARM["done_cines"] = 0
+        for ci, c in enumerate(cines):
+            ALLO_WARM["cinema"] = c.get("name") or c.get("id") or ""
+            ALLO_WARM["cinema_id"] = c.get("allocineId") or c.get("id") or ""
+            # J..J+7 : toujours rafraîchir (le programme de la semaine peut être complété après un 1er cache partiel).
             if k >= ALLO_WARM_FORCE_DAYS:
                 with LOCK: hit = CACHE.get("allo:" + c["allocineId"] + dd)
                 if hit and now_ts - hit[0] < ALLO_WARM_REFRESH:
+                    ALLO_WARM["done_cines"] = ci + 1
                     continue
             if sleep:
                 while time.time() < STAT["backoff_until"]: sleep(15)
@@ -650,6 +716,7 @@ def warm_pass(cines=None, today=None, fetch=None, now_ts=None, sleep=None):
                 _warm_one(c, dd, force=(k < ALLO_WARM_FORCE_DAYS))
             else:
                 fetch(c, dd)
+            ALLO_WARM["done_cines"] = ci + 1
         ALLO_WARM["done_days"] = k + 1
         walked = k + 1
         if not day_is_computed(dd, cines):
@@ -669,14 +736,16 @@ def warm_pass(cines=None, today=None, fetch=None, now_ts=None, sleep=None):
         elapsed = max(0.001, time.time() - t0)
         remain = max(0, n - (k + 1))
         ALLO_WARM["eta_s"] = int(remain * (elapsed / (k + 1)))
-        if k >= 6 and empty >= 3:
-            break
+        # v38 : on ne s’arrête plus après 3 jours vides : des séances publiées (événements) peuvent
+        # exister après un trou. On va jusqu’au dernier jour publié, plafonné à ALLO_WARM_MAX.
         k += 1
     if last_show:
         ALLO_WARM["last"] = last_show
         allo_meta_save()
     ALLO_WARM["pass_at"] = int(time.time())
     ALLO_WARM["day"] = ""
+    ALLO_WARM["cinema"] = ""
+    ALLO_WARM["cinema_id"] = ""
     return {"last": last_show, "days": walked, "empty_streak": empty, "computed": computed_n}
 
 
@@ -1722,7 +1791,7 @@ if __name__ == "__main__":
     print("Ctrl+C pour arrêter", flush=True)
     def warm():
         # v32 : un seul worker, même intervalle ALLO_GAP, cache disque, un jour non calculé n’est pas « vide ».
-        BG.on = True
+        BG.on = True; BG.role = "warm"
         ALLO_WARM["started"] = int(time.time())
         while True:
             try:
